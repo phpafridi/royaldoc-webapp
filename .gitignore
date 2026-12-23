@@ -1,0 +1,10 @@
+node_modules
+.next
+.env
+src/generated
+next-env.d.ts
+*.tsbuildinfo
+.outbox
+
+# profile pictures (private uploads)
+storage/

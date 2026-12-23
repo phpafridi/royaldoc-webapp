@@ -1,0 +1,1554 @@
+// Royal Doctor platform — PostgreSQL schema (Prisma 7)
+// Money is stored as Decimal(10,2) in AED.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────── Enums ─────────────────────────
+
+enum Role {
+  PATIENT
+  CLINICIAN
+  DISPATCHER
+  ADMIN
+  FINANCE
+  LAB
+}
+
+enum ClinicianType {
+  DOCTOR
+  NURSE
+  PHYSIO
+  LAB_TECH
+}
+
+enum BookingStatus {
+  REQUESTED
+  ASSIGNED
+  ACCEPTED
+  EN_ROUTE
+  ARRIVED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum PrescriptionStatus {
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+enum DoseStatus {
+  TAKEN
+  SKIPPED
+  SNOOZED
+  MISSED
+}
+
+enum LabOrderStatus {
+  ORDERED
+  COLLECTED
+  IN_LAB
+  RESULTED
+  REVIEWED
+  CANCELLED
+}
+
+enum ResultFlag {
+  NORMAL
+  LOW
+  HIGH
+  CRITICAL_LOW
+  CRITICAL_HIGH
+  POSITIVE
+  NEGATIVE
+  ABNORMAL
+}
+
+enum InvoiceKind {
+  VISIT
+  LAB
+}
+
+enum InvoiceStatus {
+  ISSUED
+  PAID
+  VOID
+  REFUNDED
+}
+
+enum PaymentMethod {
+  APPLE_PAY
+  CARD
+  INSURANCE
+  CASH
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+enum RefundStatus {
+  PENDING
+  COMPLETED
+  REJECTED
+}
+
+enum ClaimStatus {
+  SUBMITTED
+  APPROVED
+  PARTIAL
+  REJECTED
+  PAID
+}
+
+enum ThreadStatus {
+  OPEN
+  CLOSED
+}
+
+// ───────────────────────── People ─────────────────────────
+
+model User {
+  id           String    @id @default(cuid())
+  role         Role      @default(PATIENT)
+  name         String
+  username     String?   @unique // app sign-in name (lowercase); staff sign in with email
+  phone        String?   @unique
+  email        String?   @unique
+  passwordHash String?
+  active       Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  lastLoginAt  DateTime?
+  locale       String    @default("en") // en | ar
+  consentVersion String? // version of terms/privacy/health-data consent accepted
+  consentAt    DateTime?
+  deletedAt    DateTime? // account deleted by the user (personal data removed; medical records retained)
+  mustChangePassword Boolean @default(false)
+  tokenVersion Int       @default(0) // bumped on password change/reset → old sign-ins stop working
+  avatarPath   String? // profile picture file under storage/avatars
+  avatarAt     DateTime?
+  chatPausedUntil DateTime? // support chat paused by staff (do not disturb); year 9999 = until turned back on
+  chatPausedNote  String?
+  profileCompletedAt DateTime? // first-time onboarding finished
+
+  clinician        ClinicianProfile?
+  managedPatients  Patient[]         @relation("PatientAccount")
+  selfPatient      Patient?          @relation("PatientLogin")
+  addresses        Address[]
+  bookingsMade     Booking[]         @relation("BookedBy")
+  invoicesBilled   Invoice[]         @relation("BilledTo")
+  notifications    Notification[]
+  devices          Device[]
+  auditLogs        AuditLog[]
+  ratingsGiven     Rating[]          @relation("Rater")
+  prescriptionsBy  Prescription[]    @relation("Prescriber")
+  labOrdersBy      LabOrder[]        @relation("OrderedBy")
+  labOrdersReview  LabOrder[]        @relation("ReviewedBy")
+  reminders        Reminder[]
+  doseLogs         DoseLog[]
+  bookingEvents    BookingEvent[]
+  refundsCreated   Refund[]          @relation("RefundBy")
+  claimsDecided    InsuranceClaim[]  @relation("ClaimDecidedBy")
+  passwordResets   PasswordReset[]
+  threads          SupportThread[]   @relation("ThreadUser")
+  messages         SupportMessage[]
+  shiftsCreated    Shift[]           @relation("ShiftBy")
+  settingsChanged  Setting[]
+  clientErrors     ClientError[]
+
+  // Business modules
+  customerLink     Customer[]        @relation("CustomerAppUser")
+  leadsOwned       Lead[]            @relation("LeadOwner")
+  leadActivities   LeadActivity[]    @relation("LeadActivityBy")
+  quotesCreated    Quotation[]       @relation("QuoteBy")
+  salesCreated     SalesInvoice[]    @relation("SalesBy")
+  customerPayments CustomerPayment[] @relation("CustomerPaymentBy")
+  stockBag         StockLocation?    @relation("ClinicianBag")
+  stockMoves       StockMove[]       @relation("StockMoveBy")
+  posCreated       PurchaseOrder[]   @relation("PoBy")
+  vendorPayments   VendorPayment[]   @relation("VendorPaymentBy")
+  expenses         Expense[]         @relation("ExpenseBy")
+  journalEntries   JournalEntry[]    @relation("JournalBy")
+  eventsCreated    CalendarEvent[]   @relation("EventBy")
+  eventsAttending  CalendarAttendee[]
+
+  // HR
+  employee         Employee?          @relation("EmployeeUser")
+  attendanceImports AttendanceImport[] @relation("ImportBy")
+  attendanceEdits  AttendanceAdjust[] @relation("AdjustBy")
+  payrollRuns      PayrollRun[]       @relation("PayrollBy")
+  labFiles            LabReportFile[] @relation("LabFileBy")
+}
+
+model ClinicianProfile {
+  userId      String        @id
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type        ClinicianType
+  licenseNo   String        @unique // DHA licence number
+  specialty   String?
+  onDuty      Boolean       @default(false)
+  lat         Float?
+  lng         Float?
+  lastSeenAt  DateTime?
+  ratingAvg   Float         @default(0)
+  ratingCount Int           @default(0)
+
+  bookings     Booking[]
+  locationLogs LocationPing[]
+  ratings      Rating[]
+  shifts       Shift[]
+}
+
+/// A person who receives care. Managed by an account holder (e.g. Ahmed),
+/// optionally linked to their own login (e.g. Fatima's phone) — medicine
+/// alarms ring only on the patient's own linked device.
+model Patient {
+  id            String    @id @default(cuid())
+  accountId     String
+  account       User      @relation("PatientAccount", fields: [accountId], references: [id], onDelete: Cascade)
+  loginUserId   String?   @unique
+  loginUser     User?     @relation("PatientLogin", fields: [loginUserId], references: [id])
+  name          String
+  relation      String    @default("Self") // Self, Mother, Father, Child, Spouse…
+  phone         String? // when this person signs in with this phone, their login is linked
+  dob           DateTime?
+  gender        String? // F / M
+  allergies     String?
+  conditions    String?
+  insurer       String?
+  insuranceNo   String?
+  emergencyName  String?
+  emergencyPhone String?
+  createdAt     DateTime  @default(now())
+
+  bookings      Booking[]
+  prescriptions Prescription[]
+  labOrders     LabOrder[]
+  invoices      Invoice[]
+  reminders     Reminder[]
+  doseLogs      DoseLog[]
+
+  @@index([accountId])
+  @@index([phone])
+}
+
+model Address {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label     String // Home, Hotel, Office
+  line1     String
+  area      String
+  emirate   String    @default("Dubai")
+  lat       Float
+  lng       Float
+  locationQuality String? // pin (or null) | street | area | emirate — area/emirate mean "approximate, confirm with the patient"
+  notes     String?
+  createdAt DateTime  @default(now())
+  bookings  Booking[]
+}
+
+model Device {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  pushToken String   @unique
+  platform  String
+  createdAt DateTime @default(now())
+}
+
+model OtpCode {
+  id         String    @id @default(cuid())
+  phone      String
+  codeHash   String
+  expiresAt  DateTime
+  attempts   Int       @default(0)
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@index([phone, createdAt])
+}
+
+// ───────────────────────── Catalogue ─────────────────────────
+
+model Service {
+  id            String        @id @default(cuid())
+  slug          String        @unique
+  name          String
+  nameAr        String? // shown in the app when it is in Arabic
+  category      String
+  description   String?
+  descriptionAr String?
+  priceAed      Decimal?      @db.Decimal(10, 2) // null = "Ask us"
+  durationMin   Int           @default(45)
+  clinicianType ClinicianType
+  active        Boolean       @default(true)
+  sortOrder     Int           @default(0)
+  bookings      Booking[]
+}
+
+model LabTest {
+  id              String             @id @default(cuid())
+  code            String             @unique // CBC, CRP, VITD …
+  name            String
+  nameAr          String?
+  description     String?
+  sampleType      String             @default("Blood")
+  priceAed        Decimal            @db.Decimal(10, 2)
+  turnaroundHours Int                @default(24)
+  active          Boolean            @default(true)
+  components      LabTestComponent[]
+  orderItems      LabOrderItem[]
+}
+
+/// One measured value of a test (CBC has 8, CRP has 1). Reference ranges live here.
+model LabTestComponent {
+  id        String           @id @default(cuid())
+  testId    String
+  test      LabTest          @relation(fields: [testId], references: [id], onDelete: Cascade)
+  name      String
+  unit      String?
+  refLow    Decimal?         @db.Decimal(12, 3)
+  refHigh   Decimal?         @db.Decimal(12, 3)
+  refText   String? // e.g. "< 5", "Not detected"
+  qualitative Boolean        @default(false) // culture / positive-negative tests
+  sortOrder Int              @default(0)
+  results   LabResultValue[]
+}
+
+// ───────────────────────── Bookings ─────────────────────────
+
+model Booking {
+  id           String            @id @default(cuid())
+  code         String            @unique // RD-2041
+  channel      String? // app | phone | whatsapp | website | walk-in (null = app, for older bookings)
+  publicToken  String?           @unique // private "follow your visit" link for patients without the app
+  patientId    String
+  patient      Patient           @relation(fields: [patientId], references: [id])
+  bookedById   String
+  bookedBy     User              @relation("BookedBy", fields: [bookedById], references: [id])
+  serviceId    String
+  service      Service           @relation(fields: [serviceId], references: [id])
+  addressId    String
+  address      Address           @relation(fields: [addressId], references: [id])
+  clinicianId  String?
+  clinician    ClinicianProfile? @relation(fields: [clinicianId], references: [userId])
+  status       BookingStatus     @default(REQUESTED)
+  scheduledFor DateTime? // null = as soon as possible
+  symptoms     String?
+  priceAed     Decimal?          @db.Decimal(10, 2)
+  etaMinutes   Int?
+  cancelReason String?
+  createdAt    DateTime          @default(now())
+  assignedAt   DateTime?
+  acceptedAt   DateTime?
+  enRouteAt    DateTime?
+  arrivedAt    DateTime?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  cancelledAt  DateTime?
+
+  events        BookingEvent[]
+  locations     LocationPing[]
+  visitNote     VisitNote?
+  prescriptions Prescription[]
+  labOrders     LabOrder[]
+  invoices      Invoice[]
+  rating        Rating?
+  stockMoves    StockMove[]
+
+  @@index([status, createdAt])
+  @@index([clinicianId, status])
+}
+
+model BookingEvent {
+  id        String   @id @default(cuid())
+  bookingId String
+  booking   Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  type      String // requested, assigned, accepted, en_route, arrived, vitals, prescription, lab_order, completed, invoice, payment …
+  message   String
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id])
+  data      Json?
+  createdAt DateTime @default(now())
+
+  @@index([bookingId, createdAt])
+}
+
+model LocationPing {
+  id          String           @id @default(cuid())
+  clinicianId String
+  clinician   ClinicianProfile @relation(fields: [clinicianId], references: [userId], onDelete: Cascade)
+  bookingId   String?
+  booking     Booking?         @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  lat         Float
+  lng         Float
+  heading     Float?
+  speed       Float?
+  createdAt   DateTime         @default(now())
+
+  @@index([bookingId, createdAt])
+}
+
+model VisitNote {
+  bookingId   String   @id
+  booking     Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  bpSystolic  Int?
+  bpDiastolic Int?
+  pulse       Int?
+  tempC       Decimal? @db.Decimal(4, 1)
+  spo2        Int?
+  respRate    Int?
+  glucose     Decimal? @db.Decimal(5, 1)
+  complaint   String?
+  examination String?
+  diagnosis   String?
+  icd10       String?
+  plan        String?
+  updatedAt   DateTime @updatedAt
+}
+
+// ───────────────────────── Prescriptions & reminders ─────────────────────────
+
+model Prescription {
+  id           String             @id @default(cuid())
+  code         String             @unique // RX-2041, RX-2041-2
+  bookingId    String?
+  booking      Booking?           @relation(fields: [bookingId], references: [id])
+  patientId    String
+  patient      Patient            @relation(fields: [patientId], references: [id])
+  prescriberId String
+  prescriber   User               @relation("Prescriber", fields: [prescriberId], references: [id])
+  status       PrescriptionStatus @default(ACTIVE)
+  notes        String?
+  issuedAt     DateTime           @default(now())
+  items        PrescriptionItem[]
+}
+
+/// Dose and timing for one medicine. `times` are local clock times ("08:00").
+/// Weekly medicines use `weekdays` (0=Sun … 6=Sat). As-needed medicines set `asNeeded`.
+model PrescriptionItem {
+  id             String       @id @default(cuid())
+  prescriptionId String
+  prescription   Prescription @relation(fields: [prescriptionId], references: [id], onDelete: Cascade)
+  drugName       String
+  strength       String? // 500 mg
+  form           String       @default("tablet")
+  dose           String // "1 tablet"
+  route          String       @default("oral")
+  frequencyLabel String // "3× daily", "Every 4 h if needed", "Weekly"
+  times          String[] // ["08:00","14:00","20:00"]
+  weekdays       Int[] // [] = every day
+  intervalHours  Int? // for as-needed
+  asNeeded       Boolean      @default(false)
+  withFood       String? // before | after | with | any
+  durationDays   Int
+  startDate      DateTime
+  instructions   String?
+  /// Given from our stock during the visit (null = buy at an outside pharmacy)
+  productId      String?
+  product        Product?     @relation(fields: [productId], references: [id], onDelete: SetNull)
+  dispensedQty   Int?
+  reminders      Reminder[]
+  doseLogs       DoseLog[]
+}
+
+/// A reminder for one medicine, ringing on the patient's own device user.
+model Reminder {
+  id           String           @id @default(cuid())
+  itemId       String
+  item         PrescriptionItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  patientId    String
+  patient      Patient          @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  deviceUserId String
+  deviceUser   User             @relation(fields: [deviceUserId], references: [id])
+  enabled      Boolean          @default(true)
+  sound        Boolean          @default(true)
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime         @updatedAt
+
+  @@unique([itemId, deviceUserId])
+}
+
+model DoseLog {
+  id           String           @id @default(cuid())
+  itemId       String
+  item         PrescriptionItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  patientId    String
+  patient      Patient          @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  scheduledAt  DateTime
+  status       DoseStatus
+  recordedAt   DateTime         @default(now())
+  recordedById String
+  recordedBy   User             @relation(fields: [recordedById], references: [id])
+
+  @@unique([itemId, scheduledAt])
+}
+
+// ───────────────────────── Labs ─────────────────────────
+
+model LabOrder {
+  id           String         @id @default(cuid())
+  code         String         @unique // LO-2041
+  bookingId    String?
+  booking      Booking?       @relation(fields: [bookingId], references: [id])
+  patientId    String
+  patient      Patient        @relation(fields: [patientId], references: [id])
+  orderedById  String
+  orderedBy    User           @relation("OrderedBy", fields: [orderedById], references: [id])
+  status       LabOrderStatus @default(ORDERED)
+  labPartner   String?
+  reportNo     String?
+  collectedAt  DateTime?
+  resultedAt   DateTime?
+  reviewedAt   DateTime?
+  reviewedById String?
+  reviewedBy   User?          @relation("ReviewedBy", fields: [reviewedById], references: [id])
+  reviewNote   String?
+  createdAt    DateTime       @default(now())
+  items        LabOrderItem[]
+  invoice      Invoice?
+  files        LabReportFile[]
+}
+
+/// The lab's own report (scan, photo or PDF) attached as proof. Patients can download it once results are released.
+model LabReportFile {
+  id           String   @id @default(cuid())
+  orderId      String
+  order        LabOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  name         String // original file name, for downloads
+  type         String // image/jpeg | image/png | application/pdf
+  size         Int
+  path         String // file name inside storage/lab-reports
+  uploadedById String?
+  uploadedBy   User?    @relation("LabFileBy", fields: [uploadedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@index([orderId])
+}
+
+model LabOrderItem {
+  id       String           @id @default(cuid())
+  orderId  String
+  order    LabOrder         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  testId   String
+  test     LabTest          @relation(fields: [testId], references: [id])
+  priceAed Decimal          @db.Decimal(10, 2)
+  results  LabResultValue[]
+
+  @@unique([orderId, testId])
+}
+
+model LabResultValue {
+  id          String            @id @default(cuid())
+  orderItemId String
+  orderItem   LabOrderItem      @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  componentId String?
+  component   LabTestComponent? @relation(fields: [componentId], references: [id])
+  name        String
+  valueNum    Decimal?          @db.Decimal(12, 3)
+  valueText   String?
+  unit        String?
+  refLow      Decimal?          @db.Decimal(12, 3)
+  refHigh     Decimal?          @db.Decimal(12, 3)
+  refText     String?
+  flag        ResultFlag        @default(NORMAL)
+  comment     String?
+  sortOrder   Int               @default(0)
+}
+
+// ───────────────────────── Billing ─────────────────────────
+
+/// Visit and lab tests are always separate invoices (INV-2041 and INV-2041-L).
+model Invoice {
+  id         String        @id @default(cuid())
+  number     String        @unique
+  kind       InvoiceKind
+  bookingId  String?
+  booking    Booking?      @relation(fields: [bookingId], references: [id])
+  labOrderId String?       @unique
+  labOrder   LabOrder?     @relation(fields: [labOrderId], references: [id])
+  patientId  String
+  patient    Patient       @relation(fields: [patientId], references: [id])
+  billedToId String
+  billedTo   User          @relation("BilledTo", fields: [billedToId], references: [id])
+  status     InvoiceStatus @default(ISSUED)
+  dueMethod  PaymentMethod? // CASH (collected at the visit) or INSURANCE (claim sent to the insurer)
+  subtotal   Decimal       @db.Decimal(10, 2)
+  vatRate    Decimal       @default(0) @db.Decimal(5, 4)
+  vat        Decimal       @db.Decimal(10, 2)
+  total      Decimal       @db.Decimal(10, 2)
+  currency   String        @default("AED")
+  issuedAt   DateTime      @default(now())
+  paidAt     DateTime?
+  items      InvoiceItem[]
+  payments   Payment[]
+  refunds    Refund[]
+  claims     InsuranceClaim[]
+
+  @@index([status])
+}
+
+model InvoiceItem {
+  id          String  @id @default(cuid())
+  invoiceId   String
+  invoice     Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  code        String?
+  description String
+  qty         Int     @default(1)
+  unitPrice   Decimal @db.Decimal(10, 2)
+  total       Decimal @db.Decimal(10, 2)
+}
+
+model Payment {
+  id          String        @id @default(cuid())
+  invoiceId   String
+  invoice     Invoice       @relation(fields: [invoiceId], references: [id])
+  method      PaymentMethod
+  amount      Decimal       @db.Decimal(10, 2)
+  provider    String
+  providerRef String?
+  status      PaymentStatus @default(PENDING)
+  createdAt   DateTime      @default(now())
+}
+
+// ───────────────────────── Feedback, notifications, audit ─────────────────────────
+
+model Rating {
+  id          String           @id @default(cuid())
+  bookingId   String           @unique
+  booking     Booking          @relation(fields: [bookingId], references: [id])
+  raterId     String
+  rater       User             @relation("Rater", fields: [raterId], references: [id])
+  clinicianId String
+  clinician   ClinicianProfile @relation(fields: [clinicianId], references: [userId])
+  stars       Int
+  comment     String?
+  createdAt   DateTime         @default(now())
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String
+  title     String
+  body      String
+  data      Json?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id])
+  action    String // view | create | update | status | pay | login …
+  entity    String
+  entityId  String?
+  ip        String?
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+}
+
+model Counter {
+  key   String @id
+  value Int
+}
+
+// ───────────────────────── Refunds & insurance ─────────────────────────
+
+model Refund {
+  id          String       @id @default(cuid())
+  invoiceId   String
+  invoice     Invoice      @relation(fields: [invoiceId], references: [id])
+  amount      Decimal      @db.Decimal(10, 2)
+  reason      String
+  status      RefundStatus @default(PENDING)
+  method      String? // original payment method or bank transfer
+  providerRef String?
+  createdById String?
+  createdBy   User?        @relation("RefundBy", fields: [createdById], references: [id])
+  createdAt   DateTime     @default(now())
+  completedAt DateTime?
+
+  @@index([status])
+}
+
+/// Claim for one invoice. When the insurer covers part, the patient pays the rest (co-pay).
+model InsuranceClaim {
+  id             String      @id @default(cuid())
+  invoiceId      String
+  invoice        Invoice     @relation(fields: [invoiceId], references: [id])
+  insurer        String
+  memberNo       String
+  status         ClaimStatus @default(SUBMITTED)
+  claimedAmount  Decimal     @db.Decimal(10, 2)
+  approvedAmount Decimal?    @db.Decimal(10, 2)
+  reference      String?
+  note           String?
+  submittedAt    DateTime    @default(now())
+  decidedAt      DateTime?
+  decidedById    String?
+  decidedBy      User?       @relation("ClaimDecidedBy", fields: [decidedById], references: [id])
+
+  @@index([status])
+}
+
+// ───────────────────────── Staff accounts ─────────────────────────
+
+model PasswordReset {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+}
+
+// ───────────────────────── Support chat ─────────────────────────
+
+model SupportThread {
+  id            String           @id @default(cuid())
+  userId        String
+  user          User             @relation("ThreadUser", fields: [userId], references: [id], onDelete: Cascade)
+  bookingId     String?
+  subject       String
+  status        ThreadStatus     @default(OPEN)
+  lastMessageAt DateTime         @default(now())
+  userUnread    Int              @default(0)
+  staffUnread   Int              @default(0)
+  createdAt     DateTime         @default(now())
+  messages      SupportMessage[]
+
+  @@index([status, lastMessageAt])
+  @@index([userId])
+}
+
+model SupportMessage {
+  id        String        @id @default(cuid())
+  threadId  String
+  thread    SupportThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  senderId  String
+  sender    User          @relation(fields: [senderId], references: [id])
+  fromStaff Boolean       @default(false)
+  body      String
+  createdAt DateTime      @default(now())
+
+  @@index([threadId, createdAt])
+}
+
+// ───────────────────────── Clinician schedule ─────────────────────────
+
+model Shift {
+  id          String           @id @default(cuid())
+  clinicianId String
+  clinician   ClinicianProfile @relation(fields: [clinicianId], references: [userId], onDelete: Cascade)
+  startsAt    DateTime
+  endsAt      DateTime
+  note        String?
+  createdById String?
+  createdBy   User?            @relation("ShiftBy", fields: [createdById], references: [id])
+  createdAt   DateTime         @default(now())
+
+  @@index([clinicianId, startsAt])
+  @@index([startsAt, endsAt])
+}
+
+// ───────────────────────── Monitoring ─────────────────────────
+
+model ClientError {
+  id        String   @id @default(cuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  source    String // mobile | admin | server
+  message   String
+  stack     String?
+  context   Json?
+  platform  String?
+  appVersion String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+// ───────────────────────── Settings (edited in /admin/settings) ─────────────────────────
+
+/// Business settings editable by admins. Secret values (SMTP password, tokens) are AES-GCM encrypted.
+model Setting {
+  key         String   @id
+  value       String
+  secret      Boolean  @default(false)
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+  updatedBy   User?    @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+}
+
+/** Every sign-in / registration attempt, for brute-force limits (per account and per IP) and the audit trail. */
+model LoginAttempt {
+  id        String   @id @default(cuid())
+  kind      String // app | staff | register
+  key       String // lower-case username or email
+  ip        String?
+  success   Boolean
+  createdAt DateTime @default(now())
+
+  @@index([key, createdAt])
+  @@index([ip, createdAt])
+}
+
+
+// ═════════════════════════ Business modules (admin) ═════════════════════════
+// CRM → quotations → customer invoices; purchase → stock (batches, expiry) → use on visits;
+// expenses; double-entry accounting with UAE VAT. Amounts in AED.
+
+enum CustomerKind {
+  PERSON
+  COMPANY
+}
+
+enum LeadStage {
+  NEW
+  CONTACTED
+  QUALIFIED
+  QUOTED
+  WON
+  LOST
+}
+
+enum QuoteStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  DECLINED
+  INVOICED
+  CANCELLED
+}
+
+enum SalesStatus {
+  DRAFT
+  OPEN
+  PAID
+  VOID
+}
+
+enum MoneyMethod {
+  BANK_TRANSFER
+  CARD
+  CASH
+  CHEQUE
+}
+
+enum ProductKind {
+  MEDICINE
+  CONSUMABLE
+  EQUIPMENT
+}
+
+enum LocationKind {
+  WAREHOUSE
+  BAG
+}
+
+enum MoveReason {
+  RECEIPT
+  TRANSFER
+  USE
+  RETURN
+  SALE
+  ADJUST
+  EXPIRED
+}
+
+enum PoStatus {
+  DRAFT
+  ORDERED
+  PARTIAL
+  RECEIVED
+  CANCELLED
+}
+
+enum PaidFrom {
+  BANK
+  CASH
+  EMPLOYEE
+}
+
+enum AccountType {
+  ASSET
+  LIABILITY
+  EQUITY
+  INCOME
+  EXPENSE
+}
+
+enum EventKind {
+  MEETING
+  TRAINING
+  LEAVE
+  REMINDER
+  OTHER
+}
+
+model Customer {
+  id          String       @id @default(cuid())
+  kind        CustomerKind @default(COMPANY)
+  name        String
+  contactName String?
+  phone       String?
+  email       String?
+  trn         String? // UAE tax registration number (on tax invoices)
+  address     String?
+  notes       String?
+  userId      String? // linked app account, if the customer is also a patient
+  user        User?        @relation("CustomerAppUser", fields: [userId], references: [id])
+  active      Boolean      @default(true)
+  createdAt   DateTime     @default(now())
+
+  leads    Lead[]
+  quotes   Quotation[]
+  invoices SalesInvoice[]
+
+  @@index([name])
+}
+
+model Lead {
+  id           String    @id @default(cuid())
+  title        String // e.g. "Post-surgery nursing, 2 weeks"
+  name         String // contact person
+  company      String?
+  phone        String?
+  email        String?
+  source       String    @default("Phone") // Website, Phone, WhatsApp, Referral, Walk-in, Hotel, Corporate, Other
+  interest     String? // service they asked about
+  stage        LeadStage @default(NEW)
+  value        Decimal?  @db.Decimal(10, 2) // expected revenue
+  ownerId      String?
+  owner        User?     @relation("LeadOwner", fields: [ownerId], references: [id])
+  customerId   String?
+  customer     Customer? @relation(fields: [customerId], references: [id])
+  nextActionAt DateTime?
+  nextAction   String?
+  lostReason   String?
+  notes        String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  closedAt     DateTime?
+  /// Where an ad lead came from (Meta lead form or the website form with ?utm_campaign=…)
+  campaign     String?
+  adName       String?
+  formName     String?
+  metaLeadId   String?   @unique
+  answers      Json? // the form's questions and answers, as filled in
+
+  activities LeadActivity[]
+  quotes     Quotation[]
+
+  @@index([stage])
+}
+
+model LeadActivity {
+  id     String   @id @default(cuid())
+  leadId String
+  lead   Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  kind   String // note, call, whatsapp, email, meeting, stage, form
+  body   String
+  outcome String? // calls: answered, no_answer, busy, wrong_number, call_back
+  nextAt  DateTime? // follow-up date set with this activity
+  byId   String?
+  by     User?    @relation("LeadActivityBy", fields: [byId], references: [id])
+  at     DateTime @default(now())
+
+  @@index([leadId, at])
+}
+
+model Quotation {
+  id          String      @id @default(cuid())
+  number      String      @unique // QT-1001
+  customerId  String
+  customer    Customer    @relation(fields: [customerId], references: [id])
+  leadId      String?
+  lead        Lead?       @relation(fields: [leadId], references: [id])
+  status      QuoteStatus @default(DRAFT)
+  issueDate   DateTime    @default(now())
+  validUntil  DateTime
+  notes       String?
+  terms       String?
+  subtotal    Decimal     @default(0) @db.Decimal(12, 2)
+  vat         Decimal     @default(0) @db.Decimal(12, 2)
+  total       Decimal     @default(0) @db.Decimal(12, 2)
+  createdById String?
+  createdBy   User?       @relation("QuoteBy", fields: [createdById], references: [id])
+  sentAt      DateTime?
+  decidedAt   DateTime?
+  createdAt   DateTime    @default(now())
+
+  lines   QuoteLine[]
+  invoice SalesInvoice?
+
+  @@index([status])
+}
+
+model QuoteLine {
+  id          String    @id @default(cuid())
+  quotationId String
+  quotation   Quotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  productId   String?
+  product     Product?  @relation(fields: [productId], references: [id])
+  serviceSlug String?
+  description String
+  qty         Decimal   @db.Decimal(10, 2)
+  unitPrice   Decimal   @db.Decimal(12, 2)
+  discountPct Decimal   @default(0) @db.Decimal(5, 2)
+  vatRate     Decimal   @default(0.05) @db.Decimal(5, 4)
+  net         Decimal   @db.Decimal(12, 2)
+  vat         Decimal   @db.Decimal(12, 2)
+  sort        Int       @default(0)
+}
+
+model SalesInvoice {
+  id          String      @id @default(cuid())
+  number      String      @unique // SI-1001
+  customerId  String
+  customer    Customer    @relation(fields: [customerId], references: [id])
+  quotationId String?     @unique
+  quotation   Quotation?  @relation(fields: [quotationId], references: [id])
+  status      SalesStatus @default(DRAFT)
+  issueDate   DateTime    @default(now())
+  dueDate     DateTime
+  notes       String?
+  subtotal    Decimal     @default(0) @db.Decimal(12, 2)
+  vat         Decimal     @default(0) @db.Decimal(12, 2)
+  total       Decimal     @default(0) @db.Decimal(12, 2)
+  paid        Decimal     @default(0) @db.Decimal(12, 2)
+  createdById String?
+  createdBy   User?       @relation("SalesBy", fields: [createdById], references: [id])
+  postedAt    DateTime?
+  voidedAt    DateTime?
+  createdAt   DateTime    @default(now())
+
+  lines    SalesInvoiceLine[]
+  payments CustomerPayment[]
+
+  @@index([status])
+}
+
+model SalesInvoiceLine {
+  id          String       @id @default(cuid())
+  invoiceId   String
+  invoice     SalesInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  productId   String?
+  product     Product?     @relation(fields: [productId], references: [id])
+  serviceSlug String?
+  description String
+  qty         Decimal      @db.Decimal(10, 2)
+  unitPrice   Decimal      @db.Decimal(12, 2)
+  discountPct Decimal      @default(0) @db.Decimal(5, 2)
+  vatRate     Decimal      @default(0.05) @db.Decimal(5, 4)
+  net         Decimal      @db.Decimal(12, 2)
+  vat         Decimal      @db.Decimal(12, 2)
+  sort        Int          @default(0)
+}
+
+model CustomerPayment {
+  id        String       @id @default(cuid())
+  invoiceId String
+  invoice   SalesInvoice @relation(fields: [invoiceId], references: [id])
+  method    MoneyMethod
+  amount    Decimal      @db.Decimal(12, 2)
+  date      DateTime     @default(now())
+  reference String?
+  byId      String?
+  by        User?        @relation("CustomerPaymentBy", fields: [byId], references: [id])
+  createdAt DateTime     @default(now())
+}
+
+model Product {
+  id           String      @id @default(cuid())
+  sku          String      @unique
+  name         String
+  kind         ProductKind @default(MEDICINE)
+  unit         String      @default("piece") // piece, box, vial, ampoule, strip, bottle, pack
+  reorderLevel Int         @default(0)
+  costPrice    Decimal     @default(0) @db.Decimal(12, 2) // last purchase cost (per unit)
+  salePrice    Decimal?    @db.Decimal(12, 2)
+  vatRate      Decimal     @default(0.05) @db.Decimal(5, 4)
+  trackExpiry  Boolean     @default(true)
+  active       Boolean     @default(true)
+  notes        String?
+  createdAt    DateTime    @default(now())
+
+  batches    StockBatch[]
+  moves      StockMove[]
+  poLines    PoLine[]
+  quoteLines QuoteLine[]
+  salesLines SalesInvoiceLine[]
+
+  @@index([name])
+  rxItems       PrescriptionItem[]
+}
+
+model StockLocation {
+  id          String       @id @default(cuid())
+  name        String
+  kind        LocationKind @default(WAREHOUSE)
+  clinicianId String?      @unique // a clinician's bag
+  clinician   User?        @relation("ClinicianBag", fields: [clinicianId], references: [id])
+  active      Boolean      @default(true)
+  createdAt   DateTime     @default(now())
+
+  batches  StockBatch[]
+  movesIn  StockMove[]  @relation("MoveTo")
+  movesOut StockMove[]  @relation("MoveFrom")
+}
+
+model StockBatch {
+  id         String        @id @default(cuid())
+  productId  String
+  product    Product       @relation(fields: [productId], references: [id])
+  locationId String
+  location   StockLocation @relation(fields: [locationId], references: [id])
+  batchNo    String        @default("")
+  expiry     DateTime?
+  qty        Int
+  unitCost   Decimal       @db.Decimal(12, 2)
+  createdAt  DateTime      @default(now())
+
+  @@index([productId, locationId])
+  @@index([expiry])
+}
+
+model StockMove {
+  id              String         @id @default(cuid())
+  productId       String
+  product         Product        @relation(fields: [productId], references: [id])
+  batchNo         String         @default("")
+  expiry          DateTime?
+  fromId          String?
+  from            StockLocation? @relation("MoveFrom", fields: [fromId], references: [id])
+  toId            String?
+  to              StockLocation? @relation("MoveTo", fields: [toId], references: [id])
+  qty             Int
+  unitCost        Decimal        @db.Decimal(12, 2)
+  reason          MoveReason
+  bookingId       String?
+  booking         Booking?       @relation(fields: [bookingId], references: [id])
+  purchaseOrderId String?
+  purchaseOrder   PurchaseOrder? @relation(fields: [purchaseOrderId], references: [id])
+  salesInvoiceId  String?
+  returnOfId      String?        @unique // a RETURN move undoing a USE
+  returnOf        StockMove?     @relation("MoveReturn", fields: [returnOfId], references: [id])
+  returnedBy      StockMove?     @relation("MoveReturn")
+  note            String?
+  byId            String?
+  by              User?          @relation("StockMoveBy", fields: [byId], references: [id])
+  at              DateTime       @default(now())
+
+  @@index([productId, at])
+  @@index([bookingId])
+}
+
+model Vendor {
+  id           String   @id @default(cuid())
+  name         String
+  contactName  String?
+  phone        String?
+  email        String?
+  trn          String?
+  address      String?
+  paymentTerms Int      @default(30) // days
+  notes        String?
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  orders PurchaseOrder[]
+}
+
+model PurchaseOrder {
+  id           String    @id @default(cuid())
+  number       String    @unique // PO-1001
+  vendorId     String
+  vendor       Vendor    @relation(fields: [vendorId], references: [id])
+  status       PoStatus  @default(DRAFT)
+  orderDate    DateTime  @default(now())
+  expectedDate DateTime?
+  notes        String?
+  subtotal     Decimal   @default(0) @db.Decimal(12, 2)
+  vat          Decimal   @default(0) @db.Decimal(12, 2)
+  total        Decimal   @default(0) @db.Decimal(12, 2)
+  billed       Decimal   @default(0) @db.Decimal(12, 2) // value of goods received (= vendor bill), incl. VAT
+  paid         Decimal   @default(0) @db.Decimal(12, 2)
+  billNo       String? // vendor's invoice number
+  createdById  String?
+  createdBy    User?     @relation("PoBy", fields: [createdById], references: [id])
+  createdAt    DateTime  @default(now())
+
+  lines    PoLine[]
+  payments VendorPayment[]
+  moves    StockMove[]
+
+  @@index([status])
+}
+
+model PoLine {
+  id          String        @id @default(cuid())
+  poId        String
+  po          PurchaseOrder @relation(fields: [poId], references: [id], onDelete: Cascade)
+  productId   String?
+  product     Product?      @relation(fields: [productId], references: [id])
+  description String
+  qty         Int
+  received    Int           @default(0)
+  unitCost    Decimal       @db.Decimal(12, 2)
+  vatRate     Decimal       @default(0.05) @db.Decimal(5, 4)
+  net         Decimal       @db.Decimal(12, 2)
+  vat         Decimal       @db.Decimal(12, 2)
+  sort        Int           @default(0)
+}
+
+model VendorPayment {
+  id        String        @id @default(cuid())
+  poId      String
+  po        PurchaseOrder @relation(fields: [poId], references: [id])
+  method    MoneyMethod
+  amount    Decimal       @db.Decimal(12, 2)
+  date      DateTime      @default(now())
+  reference String?
+  byId      String?
+  by        User?         @relation("VendorPaymentBy", fields: [byId], references: [id])
+  createdAt DateTime      @default(now())
+}
+
+model Expense {
+  id           String    @id @default(cuid())
+  number       String    @unique // EXP-1001
+  date         DateTime
+  accountId    String
+  account      Account   @relation(fields: [accountId], references: [id])
+  description  String
+  payee        String?
+  amount       Decimal   @db.Decimal(12, 2) // before VAT
+  vat          Decimal   @default(0) @db.Decimal(12, 2) // recoverable input VAT
+  total        Decimal   @db.Decimal(12, 2)
+  paidFrom     PaidFrom
+  employeeName String? // paid personally → owed back to this person
+  reimbursedAt DateTime?
+  receiptPath  String?
+  receiptType  String?
+  byId         String?
+  by           User?     @relation("ExpenseBy", fields: [byId], references: [id])
+  voidedAt     DateTime?
+  createdAt    DateTime  @default(now())
+
+  @@index([date])
+}
+
+model Account {
+  id          String      @id @default(cuid())
+  code        String      @unique
+  name        String
+  type        AccountType
+  key         String?     @unique // system account used by automatic postings
+  description String?
+  active      Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+
+  lines    JournalLine[]
+  expenses Expense[]
+}
+
+model JournalEntry {
+  id        String   @id @default(cuid())
+  number    String   @unique // JE-1001
+  date      DateTime
+  memo      String
+  source    String? // invoice, payment, claim, refund, sales, customer_payment, receipt, vendor_payment, stock, expense, manual
+  sourceId  String?
+  sourceKey String?  @unique // makes automatic postings happen once
+  byId      String?
+  by        User?    @relation("JournalBy", fields: [byId], references: [id])
+  createdAt DateTime @default(now())
+
+  lines JournalLine[]
+
+  @@index([date])
+  @@index([source, sourceId])
+}
+
+model JournalLine {
+  id        String       @id @default(cuid())
+  entryId   String
+  entry     JournalEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  accountId String
+  account   Account      @relation(fields: [accountId], references: [id])
+  debit     Decimal      @default(0) @db.Decimal(14, 2)
+  credit    Decimal      @default(0) @db.Decimal(14, 2)
+  label     String?
+  partner   String? // name as shown
+  partyType PartyType? // who this line is with: lets every supplier, customer, employee and insurer have a ledger
+  partyId   String? // Vendor.id, Customer.id, Employee.id, or the insurer's name
+
+  @@index([accountId])
+  @@index([partyType, partyId])
+}
+
+enum PartyType {
+  VENDOR
+  CUSTOMER
+  EMPLOYEE
+  INSURER
+}
+
+model CalendarEvent {
+  id          String    @id @default(cuid())
+  title       String
+  kind        EventKind @default(MEETING)
+  startsAt    DateTime
+  endsAt      DateTime
+  allDay      Boolean   @default(false)
+  location    String?
+  notes       String?
+  createdById String?
+  createdBy   User?     @relation("EventBy", fields: [createdById], references: [id])
+  createdAt   DateTime  @default(now())
+
+  attendees CalendarAttendee[]
+
+  @@index([startsAt])
+}
+
+model CalendarAttendee {
+  eventId String
+  event   CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  userId  String
+  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([eventId, userId])
+}
+
+
+// ═════════════════════════ HR: employees, attendance, payroll ═════════════════════════
+
+enum PayMethod {
+  BANK // WPS transfer
+  CASH
+}
+
+enum DayStatus {
+  PRESENT
+  ABSENT
+  PAID_LEAVE
+  SICK_LEAVE
+  UNPAID_LEAVE
+  OFF
+  HOLIDAY
+}
+
+enum PayrollStatus {
+  DRAFT
+  APPROVED
+  PAID
+}
+
+model Employee {
+  id             String    @id @default(cuid())
+  code           String    @unique // employee no.
+  deviceId       String?   @unique // ID on the biometric machine (AC-No. / User ID)
+  name           String
+  userId         String?   @unique // linked command-center / clinician account
+  user           User?     @relation("EmployeeUser", fields: [userId], references: [id])
+  designation    String?
+  department     String?
+  nationality    String?
+  emiratesId     String?
+  laborCardNo    String? // MOHRE person ID (14 digits) — used in the WPS file
+  joinDate       DateTime
+  leftDate       DateTime?
+  phone          String?
+  email          String?
+  payMethod      PayMethod @default(BANK)
+  bankName       String?
+  iban           String?
+  routingCode    String? // bank agent routing code (9 digits) — WPS
+  basic          Decimal   @db.Decimal(12, 2)
+  housing        Decimal   @default(0) @db.Decimal(12, 2)
+  transport      Decimal   @default(0) @db.Decimal(12, 2)
+  otherAllowance Decimal   @default(0) @db.Decimal(12, 2)
+  shiftStart     String    @default("09:00")
+  shiftEnd       String    @default("18:00")
+  breakMin       Int       @default(60)
+  weeklyOff      Int[]     @default([0]) // 0 = Sunday … 6 = Saturday
+  noDeductions   Boolean   @default(false) // e.g. managers: never deducted for lateness/absence
+  noOvertime     Boolean   @default(false) // e.g. managers: overtime not paid
+  active         Boolean   @default(true)
+  notes          String?
+  createdAt      DateTime  @default(now())
+
+  punches     AttendancePunch[]
+  adjustments AttendanceAdjust[]
+  payslips    Payslip[]
+
+  @@index([name])
+  advances SalaryAdvance[]
+}
+
+model AttendanceImport {
+  id        String   @id @default(cuid())
+  fileName  String
+  rows      Int
+  punches   Int // new punches stored
+  skipped   Int // duplicates already imported
+  unmatched String[] // device IDs / names with no employee
+  fromDate  DateTime?
+  toDate    DateTime?
+  byId      String?
+  by        User?    @relation("ImportBy", fields: [byId], references: [id])
+  createdAt DateTime @default(now())
+
+  punchRows AttendancePunch[]
+}
+
+model AttendancePunch {
+  id         String            @id @default(cuid())
+  employeeId String
+  employee   Employee          @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  at         DateTime
+  importId   String?
+  import     AttendanceImport? @relation(fields: [importId], references: [id], onDelete: SetNull)
+
+  @@unique([employeeId, at])
+  @@index([at])
+}
+
+/** HR correction for one employee-day: leave, a missed punch, a manual time. Overrides what the machine says. */
+model AttendanceAdjust {
+  id         String     @id @default(cuid())
+  employeeId String
+  employee   Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       String // YYYY-MM-DD (Dubai)
+  status     DayStatus?
+  inTime     String? // HH:MM
+  outTime    String? // HH:MM
+  note       String
+  byId       String?
+  by         User?      @relation("AdjustBy", fields: [byId], references: [id])
+  at         DateTime   @default(now())
+
+  @@unique([employeeId, date])
+}
+
+model PublicHoliday {
+  id   String @id @default(cuid())
+  date String @unique // YYYY-MM-DD
+  name String
+}
+
+/// Money given to an employee ahead of salary, recovered from payroll in monthly instalments.
+model SalaryAdvance {
+  id          String    @id @default(cuid())
+  number      String    @unique // ADV-1001
+  employeeId  String
+  employee    Employee  @relation(fields: [employeeId], references: [id])
+  date        DateTime
+  amount      Decimal   @db.Decimal(12, 2)
+  monthly     Decimal   @db.Decimal(12, 2) // deducted each month until repaid
+  startMonth  String // YYYY-MM: first payroll that deducts it
+  method      String // CASH | BANK
+  reference   String?
+  reason      String?
+  byId        String?
+  cancelledAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([employeeId])
+}
+
+model PayrollRun {
+  id         String        @id @default(cuid())
+  month      String        @unique // YYYY-MM
+  status     PayrollStatus @default(DRAFT)
+  gross      Decimal       @default(0) @db.Decimal(14, 2)
+  deductions Decimal       @default(0) @db.Decimal(14, 2)
+  overtime   Decimal       @default(0) @db.Decimal(14, 2)
+  net        Decimal       @default(0) @db.Decimal(14, 2)
+  byId       String?
+  by         User?         @relation("PayrollBy", fields: [byId], references: [id])
+  approvedAt DateTime?
+  paidAt     DateTime?
+  createdAt  DateTime      @default(now())
+
+  payslips Payslip[]
+}
+
+model Payslip {
+  id               String     @id @default(cuid())
+  runId            String
+  run              PayrollRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  employeeId       String
+  employee         Employee   @relation(fields: [employeeId], references: [id])
+  // fixed pay for the month (pro-rated if joined/left mid-month)
+  basic            Decimal    @db.Decimal(12, 2)
+  housing          Decimal    @db.Decimal(12, 2)
+  transport        Decimal    @db.Decimal(12, 2)
+  otherAllowance   Decimal    @db.Decimal(12, 2)
+  // attendance
+  workDays         Int // scheduled working days in the month
+  presentDays      Int
+  absentDays       Int
+  unpaidLeaveDays  Int
+  paidLeaveDays    Int
+  lateMin          Int
+  earlyMin         Int
+  otNormalMin      Int
+  otNightMin       Int
+  otRestMin        Int
+  // money
+  absenceDeduction Decimal    @db.Decimal(12, 2)
+  lateDeduction    Decimal    @db.Decimal(12, 2)
+  overtimeCalc     Decimal    @db.Decimal(12, 2) // what the rules give
+  otApproved       Boolean    @default(false)
+  overtimePay      Decimal    @db.Decimal(12, 2) // what is paid (0 until approved)
+  bonus            Decimal    @default(0) @db.Decimal(12, 2)
+  otherDeduction   Decimal    @default(0) @db.Decimal(12, 2) // fines and other deductions
+  advanceDeduction Decimal    @default(0) @db.Decimal(12, 2) // salary advance recovered this month
+  advanceEdited    Boolean    @default(false) // HR changed the suggested amount: keep it on recalculation
+  manual           Json? // values HR typed in by hand: { absentDays, absenceDeduction, lateDeduction, overtimePay, reason, by, at }
+  note             String?
+  gross            Decimal    @db.Decimal(12, 2)
+  net              Decimal    @db.Decimal(12, 2)
+  details          Json // per-day breakdown used for the payslip
+
+  @@unique([runId, employeeId])
+}
+
+/// Addresses refused on every request (pages, API, live connection). Auto blocks expire; manual ones can be permanent.
+model IpBlock {
+  id         String    @id @default(cuid())
+  ip         String
+  reason     String
+  auto       Boolean   @default(false) // added by the platform (attack detected) rather than by an admin
+  until      DateTime? // null = until an admin removes it
+  byId       String?
+  liftedAt   DateTime?
+  liftedById String?
+  createdAt  DateTime  @default(now())
+
+  @@index([ip])
+}
